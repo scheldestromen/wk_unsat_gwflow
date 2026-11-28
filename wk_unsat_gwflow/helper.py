@@ -1,24 +1,26 @@
 import logging
 import os
+from pathlib import Path
+import sys
 
-import hydropandas as hpd
-import numpy as np
 import pandas as pd
 from matplotlib.animation import FuncAnimation, PillowWriter
 
+TOOLS_PARENT = Path(r"C:\data\python\cloned")
+if str(TOOLS_PARENT) not in sys.path:
+    sys.path.insert(0, str(TOOLS_PARENT))
+
+# fmt: off
+# isort: off
+import wk_theoolsthoorn_tools as _wk_theoolsthoorn_tools
+sys.modules.setdefault("tools", _wk_theoolsthoorn_tools)
 from tools.root_zone.src.root_zone_model import RchLam
+# isort: on
+# fmt: on
 
-logger = logging.getLogger(__name__)
 
-
-def get_station_recharge(
-    Smax_I=0.5,
-    Smax_R=100,
-    lam=0.25,
-    datespan=("2020-01-01", None),
-    station_nr=260,
-):
-    """Return leak from rootzone for a weather station within datespan.
+def get_deBilt_recharge(Smax_I=0.5, Smax_R=100, lam=0.25, datespan=("2020-01-01", None)):
+    """Return leak from rootzone for de Bilt within datespan.
 
     Parameters
     ----------
@@ -31,85 +33,74 @@ def get_station_recharge(
     lam: float  0.1 < lam <= 1
         Power in reduction of evaporation from root zone
         Ea = E (S/Smax)^lam
-    station_nr: int or list of int
-        Station number of weather station, see KNMI for list of stations.
-        323 is used for Wilhelminadorp, 260 for De Bilt.
-        if list of int, then the first is used for precipitation and the second for evaporation.
+
     Returns
     -------
-    pd.DataFrame with meteodata at the station with field 'RCH' added.
+    pd.DataFrame with fields in deBilt with field 'RCH' added.
     """
-    # meteo_csv = os.path.join(dirs.data, "DeBilt.csv")
-    # os.path.isfile(meteo_csv)
-    # deBilt = pd.read_csv(meteo_csv, header=0, parse_dates=True, index_col=0)
+    meteo_csv = os.path.join(dirs.data, "DeBilt.csv")
+    os.path.isfile(meteo_csv)
+    deBilt = pd.read_csv(meteo_csv, header=0, parse_dates=True, index_col=0)
 
-    if type(station_nr) == int:
-        # single station for precipitation and evaporation
-        precip = hpd.PrecipitationObs.from_knmi(
-            stn=station_nr,
-            start=datespan[0],
-            end=datespan[1],
-        )
-        evap = hpd.EvaporationObs.from_knmi(
-            stn=station_nr,
-            start=datespan[0],
-            end=datespan[1],
-        )
-        # convert to mm/day
-        precip = precip * 1000
-        evap = evap * 1000
-        meteo_df = pd.concat([precip["RH"], evap["EV24"]], axis=1)
+    return get_recharge(deBilt["RH"], deBilt["EV24"], Smax_I=Smax_I, Smax_R=Smax_R, lam=lam, datespan=datespan)
 
-    elif type(station_nr) == list and len(station_nr) > 1:
-        # single station for precipitation and evaporation
-        precip = hpd.PrecipitationObs.from_knmi(
-            stn=station_nr[0],
-            start=datespan[0],
-            end=datespan[1],
-            meteo_var="RD",
-        )
-        evap = hpd.EvaporationObs.from_knmi(
-            stn=station_nr[1],
-            start=datespan[0],
-            end=datespan[1],
-            meteo_var="EV24",
-        )
-        # convert to mm/day
-        precip = precip * 1000
-        evap = evap * 1000
 
-        # --- Combine the two series into a single DataFrame
-        # remove the time from both indices
-        precip.index = precip.index.date
-        evap.index = evap.index.date
+def get_recharge(
+    precipitation,
+    evaporation,
+    Smax_I=0.5,
+    Smax_R=100,
+    lam=0.25,
+    datespan=(None, None),
+):
+    """Calculate recharge from daily precipitation and evaporation.
 
-        meteo_df = pd.concat([precip["RD"], evap["EV24"]], axis=1)
-        meteo_df.rename(columns={"RD": "RH"}, inplace=True)
-        meteo_df.index = pd.to_datetime(meteo_df.index)
+    ``precipitation`` and ``evaporation`` are pandas Series in mm/day with
+    datetime indexes. For a combined CSV such as deBilt.csv, read it with
+    pandas and pass its RH and EV24 columns as the two series.
+    ``Smax_I`` and ``Smax_R`` are reservoir capacities in mm, and ``lam`` is
+    the evaporation reduction exponent. ``datespan`` limits the simulation
+    to an inclusive (start, end) pair; either bound may be None.
 
-        for idx in meteo_df.index:
-            if np.isnan(meteo_df.loc[idx, "EV24"]):
-                logger.warning(
-                    "Missing EV24 data for %s; filling with previous day's value",
-                    idx,
-                )
-                day_before = idx - pd.Timedelta(days=1)
-                meteo_df.loc[idx, "EV24"] = meteo_df.loc[day_before, "EV24"]
+    Returns a DataFrame containing RH, EV24, RCH and the other model outputs.
+    """
+    if not isinstance(precipitation, pd.Series) or not isinstance(evaporation, pd.Series):
+        raise TypeError("precipitation and evaporation must be pandas Series")
+    precip = precipitation.copy()
+    evap = evaporation.copy()
 
-    else:
-        raise ValueError("station_nr must be int or list of int with at least 2 elements.")
+    precip.index = pd.to_datetime(precip.index).normalize()
+    evap.index = pd.to_datetime(evap.index).normalize()
+    if precip.index.has_duplicates or evap.index.has_duplicates:
+        raise ValueError(
+            "precipitation and evaporation must contain at most one value per day")
+    meteo_df = pd.concat(
+        [precip.rename("RH"), evap.rename("EV24")],
+        axis=1,
+        join="outer",
+    )
+    meteo_df.sort_index(inplace=True)
 
-    # --- Shorten the series for convenience
+    for idx in meteo_df.index[meteo_df["EV24"].isna()]:
+        day_before = idx - pd.Timedelta(days=1)
+        if day_before in meteo_df.index and pd.notna(meteo_df.at[day_before, "EV24"]):
+            logging.warning(
+                "Missing EV24 data for %s; filling with previous day's value", idx)
+            meteo_df.at[idx, "EV24"] = meteo_df.at[day_before, "EV24"]
+
     if datespan[0]:
-        meteo_df = meteo_df.loc[meteo_df.index >= np.datetime64(datespan[0])]
+        meteo_df = meteo_df.loc[meteo_df.index >= pd.Timestamp(datespan[0])]
     if datespan[1]:
-        meteo_df = meteo_df.loc[meteo_df.index <= np.datetime64(datespan[1])]
+        meteo_df = meteo_df.loc[meteo_df.index <= pd.Timestamp(datespan[1])]
 
-    # --- Get the recharge simulator
-    # rch_simulator = RchEarth(Smax_I=Smax_I, Smax_R=Smax_R, lam=None)
+    if len(meteo_df) < 2:
+        raise ValueError("at least two daily observations are required")
+    if meteo_df.isna().any().any():
+        raise ValueError(
+            "precipitation or evaporation data contains missing values")
+
+    meteo_df.index.name = None
     rch_simulator = RchLam(Smax_I=Smax_I, Smax_R=Smax_R, lam=lam)
-
-    # --- Compute the recharge, see field 'RCH'
     return rch_simulator.simulate(meteo_df)
 
 
@@ -130,6 +121,7 @@ def get_animatie_by_frames(
         bitrate=1800,
     )
     animation.save(
-        os.path.join(save_folder, f"Kinematic_wave_soil {soil.code}_{name}.gif"),
+        os.path.join(
+            save_folder, f"Kinematic_wave_soil {soil.code}_{name}.gif"),
         writer=writer,
     )
