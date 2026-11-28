@@ -1,13 +1,9 @@
 """Run and plot levee water-balance calculations."""
 
-import argparse
-import cProfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from io import StringIO
 import logging
 from pathlib import Path
-import pstats
 import sys
 from typing import Any, Literal, TypedDict
 
@@ -39,7 +35,6 @@ from wk_theoolsthoorn_tools.soils.src.NL_soils import Soil
 # isort: on
 # fmt: on
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
@@ -80,22 +75,6 @@ class ModelLocation(TypedDict):
     name: str
     color: str
 
-
-class ObservationInfo(TypedDict):
-    filename: str
-    color: str
-
-
-OBSERVATION_INFO: dict[str, ObservationInfo] = {
-    "BIB": {
-        "filename": "Os_dp941-0_BIB_H.csv",
-        "color": "tab:blue",
-    },
-    "KR": {
-        "filename": "Os_dp941-0_KR_H.csv",
-        "color": "tab:green",
-    },
-}
 
 RECHARGE_COLORS = {
     "RH": "tab:brown",
@@ -188,18 +167,6 @@ def _make_recharge_scenario(
     scenario_recharge = recharge.copy()
     scenario_recharge.loc[spike_dates, "RCH"] = 40.0
     return scenario_recharge
-
-
-def load_observations(data_path: Path) -> dict[str, pd.Series]:
-    observations = {}
-    for location, info in OBSERVATION_INFO.items():
-        path = data_path / info["filename"]
-        data = pd.read_csv(path, index_col=0, parse_dates=True)
-        water_level = data["gwl_mnap"]
-        if location == "BIB":
-            water_level = water_level.resample("D").mean()
-        observations[location] = water_level
-    return observations
 
 
 def save_kinematic_animation(
@@ -840,7 +807,7 @@ def plot_observations(
             water_level.index,
             water_level,
             label=name,
-            color=OBSERVATION_INFO[name]["color"],
+            color=water_level.attrs.get("color"),
         )
     ax.set_ylabel("groundwater level [m NAP]")
     ax.set_xlabel("time")
@@ -1236,7 +1203,7 @@ def run_scenario_variation(
 
 def analyse_scenario(
     inputs,
-    data_folder,
+    observations: dict[str, pd.Series],
     save_folder: Path,
     run_animation: bool = False,
     close_figures: bool = True,
@@ -1249,8 +1216,6 @@ def analyse_scenario(
     )
     save_calculation_series(calculation, save_folder)
 
-    observations = load_observations(data_folder)
-
     plot_calculation_results(
         calculation,
         observations,
@@ -1262,120 +1227,3 @@ def analyse_scenario(
     if not close_figures:
         plt.show()
     return calculation
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--animation",
-        action="store_true",
-        help="Generate the potentially time-consuming simulation animation",
-    )
-    args = parser.parse_args()
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-    )
-
-    base_path = Path(__file__).resolve().parent
-    data_path = base_path.parent / "data"
-    save_folder = base_path.parent / "results"
-    Path(save_folder).mkdir(parents=True, exist_ok=True)
-
-    input_parameters: dict[str, Any] = {
-        "soil_code": "O05",
-        "station_nr": (741, 323),
-        "start_date": "2021-04-01",
-        "end_date": "2026-07-01",
-        "Smax_I": 0.5,
-        "Smax_R": 100,
-        "lam": 0.25,
-        "z0": 0.0,
-        "zwt": 260.0,
-        "initial_flux_cm_d": 0.1,
-        "q_avg_cm": 0.3,
-    }
-    # TO DO: recharge data beter herleidbaar maken
-    input_parameters["recharge"] = load_recharge(input_parameters)
-    base_inputs = CalculationInputs(**input_parameters)
-
-    model_locations: list[ModelLocation] = [
-        {
-            "zwt": 260.0,
-            "model_width": 11.0,
-            "name": "binnenteen",
-            "color": "tab:blue",
-        },
-        {
-            "zwt": 480.0,
-            "model_width": 15.0,
-            "name": "binnentalud",
-            "color": "tab:orange",
-        },
-        {
-            "zwt": 750.0,
-            "model_width": 5.0,
-            "name": "kruin",
-            "color": "tab:green",
-        },
-    ]
-    observations = load_observations(data_path)
-
-    if 0:
-        run_scenario_variation(
-            base_inputs,
-            "q_avg_cm",
-            [0.1, 0.3, 0.5, 1.0],
-            model_locations,
-            observations,
-            save_folder,
-            run_animation=args.animation,
-        )
-        run_scenario_variation(
-            base_inputs,
-            "soil_code",
-            ["O02", "O03", "O04", "O05"],
-            model_locations,
-            observations,
-            save_folder,
-            run_animation=args.animation,
-        )
-    recharge_variation_inputs = replace(
-        base_inputs,
-        soil_code="O03",
-        q_avg_cm=0.3,
-    )
-
-    spike_dates = pd.date_range(
-        start=pd.Timestamp(
-            year=base_inputs.recharge.index.year.min()+1, month=1, day=1),
-        end=pd.Timestamp(
-            year=base_inputs.recharge.index.year.max(), month=1, day=1),
-        freq="YS",
-    )
-    recharge_variations: dict[str, pd.DataFrame] = {
-        "normal": base_inputs.recharge.copy(),
-        "spike_40_mm_d": _make_recharge_scenario(
-            base_inputs.recharge,
-            "spike_40_mm_d",
-            spike_dates=spike_dates,
-        ),
-    }
-    fig, axes = run_scenario_variation(
-        recharge_variation_inputs,
-        "recharge",
-        recharge_variations,
-        model_locations,
-        observations,
-        save_folder,
-        run_animation=args.animation,
-        spike_dates=spike_dates,
-    )
-    td = 14
-    for ax in axes[:1+1]:
-        for spike_date in spike_dates:
-            ax.axvline(spike_date+pd.Timedelta(days=td),
-                       color="darkgreen", linestyle="--", alpha=0.7, lw=1.2, zorder=10)
-    fig.savefig(save_folder / f"recharge_scenario_variation_td{td}d.png")
-    plt.show()
-    plt.close("all")
